@@ -2,12 +2,20 @@ package weft
 
 import (
 	"errors"
-	"reflect"
+	"iter"
 	"sync"
 	"testing"
 )
 
 func ref(value ContentRef) *ContentRef { return &value }
+
+func collect[T comparable](seq iter.Seq[T]) map[T]struct{} {
+	values := make(map[T]struct{})
+	for value := range seq {
+		values[value] = struct{}{}
+	}
+	return values
+}
 
 func TestTypedIDsAreDistinctAndGraphRelative(t *testing.T) {
 	var nodeID NodeID = "shared"
@@ -61,20 +69,47 @@ func TestMultigraphClosureAndAdjacency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := g.NodeIDs(), []NodeID{"a", "b"}; !reflect.DeepEqual(got, want) {
+	if got, want := collect(g.NodeIDs()), map[NodeID]struct{}{"a": {}, "b": {}}; !equalSets(got, want) {
 		t.Fatalf("NodeIDs() = %v, want %v", got, want)
 	}
-	if got, want := g.EdgeIDs(), []EdgeID{"loop", "parallel-1", "parallel-2"}; !reflect.DeepEqual(got, want) {
+	if got, want := collect(g.EdgeIDs()), map[EdgeID]struct{}{"loop": {}, "parallel-1": {}, "parallel-2": {}}; !equalSets(got, want) {
 		t.Fatalf("EdgeIDs() = %v, want %v", got, want)
 	}
-	if got, want := g.Outgoing("a"), []EdgeID{"loop", "parallel-1", "parallel-2"}; !reflect.DeepEqual(got, want) {
+	if got, want := collect(g.Outgoing("a")), map[EdgeID]struct{}{"loop": {}, "parallel-1": {}, "parallel-2": {}}; !equalSets(got, want) {
 		t.Fatalf("Outgoing(a) = %v, want %v", got, want)
 	}
-	if got, want := g.Incoming("a"), []EdgeID{"loop"}; !reflect.DeepEqual(got, want) {
+	if got, want := collect(g.Incoming("a")), map[EdgeID]struct{}{"loop": {}}; !equalSets(got, want) {
 		t.Fatalf("Incoming(a) = %v, want %v", got, want)
 	}
-	if got, want := g.Incoming("b"), []EdgeID{"parallel-1", "parallel-2"}; !reflect.DeepEqual(got, want) {
+	if got, want := collect(g.Incoming("b")), map[EdgeID]struct{}{"parallel-1": {}, "parallel-2": {}}; !equalSets(got, want) {
 		t.Fatalf("Incoming(b) = %v, want %v", got, want)
+	}
+}
+
+func equalSets[T comparable](left, right map[T]struct{}) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for value := range left {
+		if _, ok := right[value]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func TestEnumerationStopsEarly(t *testing.T) {
+	g, err := NewGraph([]Node{{ID: "a"}, {ID: "b"}, {ID: "c"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for range g.NodeIDs() {
+		count++
+		break
+	}
+	if count != 1 {
+		t.Fatalf("iteration visited %d nodes after break, want 1", count)
 	}
 }
 
@@ -126,7 +161,7 @@ func TestContentReferencesAreCopiedAndNilMeansAbsent(t *testing.T) {
 	}
 }
 
-func TestPublishedSnapshotsRemainStable(t *testing.T) {
+func TestCallerSelectedSnapshotsRemainStable(t *testing.T) {
 	old, err := NewGraph([]Node{{ID: "n", ContentRef: ref("old")}}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -135,48 +170,35 @@ func TestPublishedSnapshotsRemainStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := NewPublisher(old)
-	selected := p.Load()
-	p.Publish(newer)
+	var selected Observation = old
+	inFlight := selected
+	selected = newer
 
-	oldNode, _ := selected.LookupNode("n")
-	newNode, _ := p.Load().LookupNode("n")
+	oldNode, _ := inFlight.LookupNode("n")
+	newNode, _ := selected.LookupNode("n")
 	if *oldNode.ContentRef != "old" || *newNode.ContentRef != "new" {
-		t.Fatalf("publication changed selected observations: old=%q new=%q", *oldNode.ContentRef, *newNode.ContentRef)
+		t.Fatalf("selected observations changed: old=%q new=%q", *oldNode.ContentRef, *newNode.ContentRef)
 	}
 }
 
-func TestConcurrentPublishAndRead(t *testing.T) {
-	first, err := NewGraph([]Node{{ID: "n", ContentRef: ref("first")}}, nil)
+func TestConcurrentReadsOfImmutableSnapshot(t *testing.T) {
+	g, err := NewGraph([]Node{{ID: "n", ContentRef: ref("content")}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := NewGraph([]Node{{ID: "n", ContentRef: ref("second")}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := NewPublisher(first)
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 500; j++ {
-				obs := p.Load()
-				node, ok := obs.LookupNode("n")
-				if !ok || node.ContentRef == nil || (*node.ContentRef != "first" && *node.ContentRef != "second") {
+				node, ok := g.LookupNode("n")
+				if !ok || node.ContentRef == nil || *node.ContentRef != "content" {
 					t.Errorf("invalid observation: node=%+v found=%v", node, ok)
 					return
 				}
 			}
 		}()
-	}
-	for i := 0; i < 500; i++ {
-		if i%2 == 0 {
-			p.Publish(second)
-		} else {
-			p.Publish(first)
-		}
 	}
 	wg.Wait()
 }

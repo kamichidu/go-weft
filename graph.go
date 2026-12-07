@@ -5,8 +5,7 @@ package weft
 import (
 	"errors"
 	"fmt"
-	"sort"
-	"sync/atomic"
+	"iter"
 )
 
 // NodeID and EdgeID are separate, independently scoped identity types. Callers
@@ -34,20 +33,20 @@ type Edge struct {
 	ContentRef *ContentRef
 }
 
-// Observation is the read contract for one selected graph. Implementations
-// return independent slices and content-reference values so callers cannot
-// mutate the observed graph.
+// Observation is the read contract for one selected graph. An observation
+// exposes the full graph facts selected for an operation; those facts remain
+// stable for the operation's duration. Enumeration order is unspecified.
 type Observation interface {
-	NodeIDs() []NodeID
-	EdgeIDs() []EdgeID
+	NodeIDs() iter.Seq[NodeID]
+	EdgeIDs() iter.Seq[EdgeID]
 	LookupNode(NodeID) (Node, bool)
 	LookupEdge(EdgeID) (Edge, bool)
-	Outgoing(NodeID) []EdgeID
-	Incoming(NodeID) []EdgeID
+	Outgoing(NodeID) iter.Seq[EdgeID]
+	Incoming(NodeID) iter.Seq[EdgeID]
 }
 
 // Snapshot is an immutable graph observation. Its zero value is an empty
-// graph. A Snapshot pins its complete state, independent of later publication.
+// graph. Callers select a Snapshot or Observation at an operation boundary.
 type Snapshot struct {
 	state *graphState
 }
@@ -55,8 +54,6 @@ type Snapshot struct {
 type graphState struct {
 	nodes    map[NodeID]Node
 	edges    map[EdgeID]Edge
-	nodeIDs  []NodeID
-	edgeIDs  []EdgeID
 	outgoing map[NodeID][]EdgeID
 	incoming map[NodeID][]EdgeID
 }
@@ -82,7 +79,6 @@ func NewGraph(nodes []Node, edges []Edge) (Snapshot, error) {
 			return Snapshot{}, fmt.Errorf("%w: %q", ErrDuplicateNode, node.ID)
 		}
 		s.nodes[node.ID] = cloneNode(node)
-		s.nodeIDs = append(s.nodeIDs, node.ID)
 	}
 	for _, edge := range edges {
 		if _, exists := s.edges[edge.ID]; exists {
@@ -96,17 +92,8 @@ func NewGraph(nodes []Node, edges []Edge) (Snapshot, error) {
 		}
 		stored := cloneEdge(edge)
 		s.edges[edge.ID] = stored
-		s.edgeIDs = append(s.edgeIDs, edge.ID)
 		s.outgoing[edge.From] = append(s.outgoing[edge.From], edge.ID)
 		s.incoming[edge.To] = append(s.incoming[edge.To], edge.ID)
-	}
-	sort.Slice(s.nodeIDs, func(i, j int) bool { return s.nodeIDs[i] < s.nodeIDs[j] })
-	sort.Slice(s.edgeIDs, func(i, j int) bool { return s.edgeIDs[i] < s.edgeIDs[j] })
-	for id := range s.outgoing {
-		sort.Slice(s.outgoing[id], func(i, j int) bool { return s.outgoing[id][i] < s.outgoing[id][j] })
-	}
-	for id := range s.incoming {
-		sort.Slice(s.incoming[id], func(i, j int) bool { return s.incoming[id][i] < s.incoming[id][j] })
 	}
 	return Snapshot{state: s}, nil
 }
@@ -136,14 +123,28 @@ func (g Snapshot) graph() *graphState {
 	return g.state
 }
 
-// NodeIDs returns the graph's node identities in sorted order.
-func (g Snapshot) NodeIDs() []NodeID {
-	return append([]NodeID(nil), g.graph().nodeIDs...)
+// NodeIDs yields the graph's node identities. Enumeration stops when yield
+// returns false.
+func (g Snapshot) NodeIDs() iter.Seq[NodeID] {
+	return func(yield func(NodeID) bool) {
+		for id := range g.graph().nodes {
+			if !yield(id) {
+				return
+			}
+		}
+	}
 }
 
-// EdgeIDs returns the graph's edge identities in sorted order.
-func (g Snapshot) EdgeIDs() []EdgeID {
-	return append([]EdgeID(nil), g.graph().edgeIDs...)
+// EdgeIDs yields the graph's edge identities. Enumeration stops when yield
+// returns false.
+func (g Snapshot) EdgeIDs() iter.Seq[EdgeID] {
+	return func(yield func(EdgeID) bool) {
+		for id := range g.graph().edges {
+			if !yield(id) {
+				return
+			}
+		}
+	}
 }
 
 // LookupNode returns a copy of the node representation for id.
@@ -164,36 +165,26 @@ func (g Snapshot) LookupEdge(id EdgeID) (Edge, bool) {
 	return cloneEdge(edge), true
 }
 
-// Outgoing returns the IDs of edges whose source is id, in sorted order.
-func (g Snapshot) Outgoing(id NodeID) []EdgeID {
-	return append([]EdgeID(nil), g.graph().outgoing[id]...)
+// Outgoing yields IDs of edges whose source is id. Enumeration stops when
+// yield returns false.
+func (g Snapshot) Outgoing(id NodeID) iter.Seq[EdgeID] {
+	return func(yield func(EdgeID) bool) {
+		for _, edgeID := range g.graph().outgoing[id] {
+			if !yield(edgeID) {
+				return
+			}
+		}
+	}
 }
 
-// Incoming returns the IDs of edges whose target is id, in sorted order.
-func (g Snapshot) Incoming(id NodeID) []EdgeID {
-	return append([]EdgeID(nil), g.graph().incoming[id]...)
-}
-
-// Publisher holds the graph selected for subsequent operations. Operations
-// should call Load once and use that returned Snapshot for their full duration.
-type Publisher struct {
-	state atomic.Pointer[graphState]
-}
-
-// NewPublisher creates a publisher initialized to initial.
-func NewPublisher(initial Snapshot) *Publisher {
-	p := &Publisher{}
-	p.Publish(initial)
-	return p
-}
-
-// Load selects and pins the currently published observation.
-func (p *Publisher) Load() Snapshot {
-	return Snapshot{state: p.state.Load()}
-}
-
-// Publish makes snapshot available to operations that load afterward. Existing
-// snapshots remain valid and unchanged.
-func (p *Publisher) Publish(snapshot Snapshot) {
-	p.state.Store(snapshot.state)
+// Incoming yields IDs of edges whose target is id. Enumeration stops when
+// yield returns false.
+func (g Snapshot) Incoming(id NodeID) iter.Seq[EdgeID] {
+	return func(yield func(EdgeID) bool) {
+		for _, edgeID := range g.graph().incoming[id] {
+			if !yield(edgeID) {
+				return
+			}
+		}
+	}
 }
