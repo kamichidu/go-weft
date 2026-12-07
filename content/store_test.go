@@ -2,10 +2,12 @@ package content
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -66,6 +68,51 @@ func TestOpenRejectsInvalidReferences(t *testing.T) {
 	for _, ref := range []weft.ContentRef{"", "sha256:", weft.ContentRef("SHA256:" + strings.Repeat("a", 64)), weft.ContentRef("sha256:" + strings.Repeat("A", 64)), weft.ContentRef("sha256:" + strings.Repeat("a", 63)), weft.ContentRef("sha256:" + strings.Repeat("a", 64) + "/../x")} {
 		if _, err := s.Open(ref); err == nil {
 			t.Fatalf("accepted %q", ref)
+		}
+	}
+}
+
+func TestNewStoreRequiresExistingDirectory(t *testing.T) {
+	root := t.TempDir() + "/not-created"
+	if _, err := NewStore(root); err == nil {
+		t.Fatal("NewStore created a missing store root")
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing root changed: %v", err)
+	}
+}
+
+func TestPutDoesNotReplaceExistingAddress(t *testing.T) {
+	root := t.TempDir()
+	s, err := NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const content = "expected content"
+	ref := weft.ContentRef("sha256:" + fmt.Sprintf("%x", sha256.Sum256([]byte(content))))
+	shard := filepath.Join(root, "sha256", string(ref)[len("sha256:"):][:2])
+	if err := os.MkdirAll(shard, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	object := filepath.Join(shard, string(ref)[len("sha256:")+2:])
+	if err := os.WriteFile(object, []byte("existing object"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotRef, err := s.Put(strings.NewReader(content))
+	if err != nil || gotRef != ref {
+		t.Fatalf("Put: ref=%q err=%v", gotRef, err)
+	}
+	got, err := os.ReadFile(object)
+	if err != nil || string(got) != "existing object" {
+		t.Fatalf("existing address replaced: %q %v", got, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "sha256"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), "tmp") {
+			t.Fatalf("temporary file remains: %s", entry.Name())
 		}
 	}
 }

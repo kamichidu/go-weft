@@ -3,7 +3,9 @@ package codec
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"iter"
 	"strings"
 	"testing"
 
@@ -16,9 +18,10 @@ func TestRoundTripAndEmpty(t *testing.T) {
 		t.Fatalf("empty decode: graph=%v err=%v", empty, err)
 	}
 	emptyRef := weft.ContentRef("")
+	edgeRef := weft.ContentRef("opaque-edge-ref")
 	g, err := weft.NewGraph(
 		[]weft.Node{{ID: "a"}, {ID: "b", ContentRef: &emptyRef}},
-		[]weft.Edge{{ID: "e1", From: "a", To: "b"}, {ID: "e2", From: "a", To: "b"}, {ID: "loop", From: "b", To: "b"}},
+		[]weft.Edge{{ID: "e1", From: "a", To: "b", ContentRef: &edgeRef}, {ID: "e2", From: "a", To: "b"}, {ID: "loop", From: "b", To: "b"}},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +43,9 @@ func TestRoundTripAndEmpty(t *testing.T) {
 	if n, ok := decoded.LookupNode("b"); !ok || n.ContentRef == nil || *n.ContentRef != "" {
 		t.Fatal("present empty ref changed")
 	}
+	if e, ok := decoded.LookupEdge("e1"); !ok || e.From != "a" || e.To != "b" || e.ContentRef == nil || *e.ContentRef != edgeRef {
+		t.Fatalf("edge representation changed: %#v", e)
+	}
 }
 
 func TestDecodeOrderAndMalformedRecords(t *testing.T) {
@@ -56,6 +62,8 @@ func TestDecodeOrderAndMalformedRecords(t *testing.T) {
 		"\n" + `{"node":{"id":"x","content_ref":null}}`,
 		"{\n  \"node\": {\"id\": \"x\", \"content_ref\": null}\n}",
 		"   \n" + `{"node":{"id":"x","content_ref":null}}`,
+		`{"node":{"id":"\ud800","content_ref":null}}`,
+		`{"node":{"id":"\udc00","content_ref":null}}`,
 	}
 	for _, input := range bad {
 		t.Run(input, func(t *testing.T) {
@@ -63,6 +71,11 @@ func TestDecodeOrderAndMalformedRecords(t *testing.T) {
 				t.Fatalf("accepted malformed %q", input)
 			}
 		})
+	}
+	invalidUTF8 := append([]byte(`{"node":{"id":"`), 0xff)
+	invalidUTF8 = append(invalidUTF8, []byte(`","content_ref":null}}`)...)
+	if _, err := Decode(bytes.NewReader(invalidUTF8)); err == nil {
+		t.Fatal("accepted invalid UTF-8")
 	}
 	for _, input := range []string{
 		`{"node":{"id":"x","content_ref":null}}` + "\n" + `{"node":{"id":"x","content_ref":null}}`,
@@ -78,14 +91,64 @@ type failWriter struct{}
 
 func (failWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
 
+type shortWriter struct{}
+
+func (shortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
 func TestEncodeStreamsAndPropagatesWriterFailure(t *testing.T) {
 	g, _ := weft.NewGraph([]weft.Node{{ID: "a"}}, nil)
 	if err := Encode(failWriter{}, g); err == nil {
 		t.Fatal("expected writer error")
 	}
+	if err := Encode(shortWriter{}, g); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short write error = %v, want %v", err, io.ErrShortWrite)
+	}
 	if err := Encode(io.Discard, g); err != nil {
 		t.Fatal(err)
 	}
+	yielded := 0
+	stream := streamingObservation{yielded: &yielded}
+	if err := Encode(failWriter{}, stream); err == nil {
+		t.Fatal("expected streaming writer error")
+	}
+	if yielded != 1 {
+		t.Fatalf("Encode enumerated %d nodes before first write; want 1", yielded)
+	}
+}
+
+func TestEncodeRejectsInvalidUTF8WithoutChangingGraphIdentity(t *testing.T) {
+	invalidID := weft.NodeID(string([]byte{0xff}))
+	g, err := weft.NewGraph([]weft.Node{{ID: invalidID}}, nil)
+	if err != nil {
+		t.Fatalf("graph core unexpectedly rejected the identity: %v", err)
+	}
+	if err := Encode(io.Discard, g); err == nil {
+		t.Fatal("Encode accepted invalid UTF-8")
+	}
+}
+
+type streamingObservation struct{ yielded *int }
+
+func (g streamingObservation) NodeIDs() iter.Seq[weft.NodeID] {
+	return func(yield func(weft.NodeID) bool) {
+		for i := range 1000 {
+			*g.yielded++
+			if !yield(weft.NodeID(fmt.Sprintf("n%d", i))) {
+				return
+			}
+		}
+	}
+}
+func (streamingObservation) EdgeIDs() iter.Seq[weft.EdgeID] { return func(func(weft.EdgeID) bool) {} }
+func (streamingObservation) LookupNode(id weft.NodeID) (weft.Node, bool) {
+	return weft.Node{ID: id}, true
+}
+func (streamingObservation) LookupEdge(weft.EdgeID) (weft.Edge, bool) { return weft.Edge{}, false }
+func (streamingObservation) Outgoing(weft.NodeID) iter.Seq[weft.EdgeID] {
+	return func(func(weft.EdgeID) bool) {}
+}
+func (streamingObservation) Incoming(weft.NodeID) iter.Seq[weft.EdgeID] {
+	return func(func(weft.EdgeID) bool) {}
 }
 
 func TestRoundTripViewRepresentation(t *testing.T) {

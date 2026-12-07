@@ -20,10 +20,15 @@ type Store struct {
 	dir string
 }
 
-// NewStore creates a store rooted at dir.
+// NewStore opens a store in an existing directory. The caller owns the root
+// directory and its durability; NewStore does not create it.
 func NewStore(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, fmt.Errorf("create store directory: %w", err)
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("stat store directory: %w", err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("store root %q is not a directory", dir)
 	}
 	return &Store{dir: dir}, nil
 }
@@ -65,39 +70,46 @@ func (s *Store) Put(r io.Reader) (weft.ContentRef, error) {
 	}
 	destination := filepath.Join(dir, hexsum[2:])
 	published := false
-	if err := publishNoReplace(name, destination); err != nil {
+	var cleanupErr error
+	// A same-filesystem hard link publishes atomically without replacing an
+	// existing destination on the supported local filesystems.
+	if err := os.Link(name, destination); err != nil {
 		if errors.Is(err, os.ErrExist) {
-			// Another publisher may have won. Sync the containing directories
-			// before reporting success for the shared immutable object.
+			// Another publisher may have won; the same directory sync below
+			// makes the shared publication durable before returning success.
 		} else {
 			return "", fmt.Errorf("publish object: %w", err)
 		}
 	} else {
 		published = true
-		// The destination is now a separate hard link to the completed inode;
-		// remove the temporary name on every path, including durability errors.
-		if err := os.Remove(name); err != nil {
-			return ref, fmt.Errorf("object published but temporary file cleanup failed: %w", err)
-		}
+	}
+	// The destination, when newly linked, is a separate name for the completed
+	// inode. Remove the temporary name before syncing the affected directories.
+	if err := os.Remove(name); err != nil {
+		cleanupErr = fmt.Errorf("remove temporary object: %w", err)
+	} else {
 		remove = false
 	}
+	var postErr error
+	if cleanupErr != nil {
+		postErr = cleanupErr
+	}
 	if err := syncDirectory(dir); err != nil {
-		if published {
-			return ref, fmt.Errorf("object published but durability uncertain: %w", err)
-		}
-		return "", fmt.Errorf("sync object directory: %w", err)
+		postErr = errors.Join(postErr, fmt.Errorf("sync object directory: %w", err))
 	}
 	if err := syncDirectory(root); err != nil {
-		if published {
-			return ref, fmt.Errorf("object published but durability uncertain: %w", err)
-		}
-		return "", fmt.Errorf("sync object root: %w", err)
+		postErr = errors.Join(postErr, fmt.Errorf("sync object root: %w", err))
 	}
+	// The caller supplied s.dir as the durability boundary. Sync it to persist
+	// the sha256 child if this Put created that directory; never sync its parent.
 	if err := syncDirectory(s.dir); err != nil {
+		postErr = errors.Join(postErr, fmt.Errorf("sync store root: %w", err))
+	}
+	if postErr != nil {
 		if published {
-			return ref, fmt.Errorf("object published but durability uncertain: %w", err)
+			return ref, fmt.Errorf("object published; durability or cleanup uncertain: %w", postErr)
 		}
-		return "", fmt.Errorf("sync store directory: %w", err)
+		return ref, fmt.Errorf("existing object durability or cleanup uncertain: %w", postErr)
 	}
 	return ref, nil
 }
@@ -122,16 +134,7 @@ func objectParts(ref string) (string, string, error) {
 			return "", "", errors.New("invalid content reference")
 		}
 	}
-	if _, err := hex.DecodeString(value); err != nil {
-		return "", "", errors.New("invalid content reference")
-	}
 	return value[:2], value[2:], nil
-}
-
-// publishNoReplace uses a hard link as an atomic no-replace publication on the
-// supported local filesystems. Both paths reside on the same filesystem.
-func publishNoReplace(tmp, destination string) error {
-	return os.Link(tmp, destination)
 }
 
 func syncDirectory(path string) error {

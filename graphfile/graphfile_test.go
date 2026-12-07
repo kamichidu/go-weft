@@ -1,7 +1,7 @@
 package graphfile
 
 import (
-	"iter"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,9 +14,22 @@ func TestSaveReplacesAtomicallyAndLoad(t *testing.T) {
 	if err := os.WriteFile(path, []byte("old data"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	old, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
 	g, _ := weft.NewGraph([]weft.Node{{ID: "new"}}, nil)
 	if err := Save(path, g); err != nil {
 		t.Fatal(err)
+	}
+	oldContents, err := io.ReadAll(old)
+	if err != nil || string(oldContents) != "old data" {
+		t.Fatalf("old open file changed during replacement: %q %v", oldContents, err)
+	}
+	newContents, err := os.ReadFile(path)
+	if err != nil || string(newContents) == "old data" {
+		t.Fatalf("path was not atomically replaced: %q %v", newContents, err)
 	}
 	loaded, err := Load(path)
 	if err != nil {
@@ -27,36 +40,26 @@ func TestSaveReplacesAtomicallyAndLoad(t *testing.T) {
 	}
 }
 
-func TestSaveEncodeFailurePreservesTargetAndCleansTemporary(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "graph.jsonl")
-	if err := os.WriteFile(path, []byte("prior"), 0o600); err != nil {
+func TestSaveRenameFailurePreservesTargetAndCleansTemporary(t *testing.T) {
+	parent := t.TempDir()
+	path := filepath.Join(parent, "graph.jsonl")
+	if err := os.Mkdir(path, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	err := Save(path, brokenObservation{})
-	if err == nil {
-		t.Fatal("expected encode failure")
+	if err := os.WriteFile(filepath.Join(path, "marker"), []byte("prior"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	got, readErr := os.ReadFile(path)
+	g, _ := weft.NewGraph([]weft.Node{{ID: "new"}}, nil)
+	err := Save(path, g)
+	if err == nil {
+		t.Fatal("expected rename failure")
+	}
+	got, readErr := os.ReadFile(filepath.Join(path, "marker"))
 	if readErr != nil || string(got) != "prior" {
 		t.Fatalf("prior target changed: %q %v", got, readErr)
 	}
-	entries, _ := os.ReadDir(filepath.Dir(path))
+	entries, _ := os.ReadDir(parent)
 	if len(entries) != 1 {
 		t.Fatalf("temporary file remains: %v", entries)
 	}
-}
-
-type brokenObservation struct{}
-
-func (brokenObservation) NodeIDs() iter.Seq[weft.NodeID] {
-	return func(y func(weft.NodeID) bool) { y("missing") }
-}
-func (brokenObservation) EdgeIDs() iter.Seq[weft.EdgeID]           { return func(func(weft.EdgeID) bool) {} }
-func (brokenObservation) LookupNode(weft.NodeID) (weft.Node, bool) { return weft.Node{}, false }
-func (brokenObservation) LookupEdge(weft.EdgeID) (weft.Edge, bool) { return weft.Edge{}, false }
-func (brokenObservation) Outgoing(weft.NodeID) iter.Seq[weft.EdgeID] {
-	return func(func(weft.EdgeID) bool) {}
-}
-func (brokenObservation) Incoming(weft.NodeID) iter.Seq[weft.EdgeID] {
-	return func(func(weft.EdgeID) bool) {}
 }
