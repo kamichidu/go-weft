@@ -35,7 +35,16 @@ type Edge struct {
 
 // Observation is the read contract for one selected graph. An observation
 // exposes the full graph facts selected for an operation; those facts remain
-// stable for the operation's duration. Enumeration order is unspecified.
+// stable for the observation's lifetime and use. NodeIDs and EdgeIDs enumerate
+// the represented identities, and lookups report their representations.
+// Outgoing and Incoming yield exactly the represented edges whose source or
+// target, respectively, is the queried node. Enumeration order is unspecified.
+// All iterators stop when yield returns false. A successful lookup returns
+// caller-owned representation data: optional ContentRef pointers and their
+// values are detached from the observation, so mutating a returned value does
+// not affect internal state or later lookups. Custom Observation
+// implementations must honor these stability, consistency, adjacency, and
+// ownership guarantees.
 type Observation interface {
 	NodeIDs() iter.Seq[NodeID]
 	EdgeIDs() iter.Seq[EdgeID]
