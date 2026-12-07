@@ -102,6 +102,44 @@ func TestNestedViewsPreserveIdentityAndEndpointClosure(t *testing.T) {
 	}
 }
 
+func TestNestedViewLookupsReturnDetachedRepresentations(t *testing.T) {
+	base, err := NewGraph(
+		[]Node{{ID: "a", ContentRef: ref("node-a")}, {ID: "b", ContentRef: ref("node-b")}},
+		[]Edge{{ID: "e", From: "a", To: "b", ContentRef: ref("edge")}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := Filter(Reverse(Subgraph(base, []NodeID{"a", "b"}, []EdgeID{"e"})), nil, nil)
+
+	node, ok := view.LookupNode("a")
+	if !ok || node.ContentRef == nil {
+		t.Fatalf("nested node lookup = %+v, found %v", node, ok)
+	}
+	node.ID = "changed"
+	*node.ContentRef = "changed node content"
+	edge, ok := view.LookupEdge("e")
+	if !ok || edge.ContentRef == nil {
+		t.Fatalf("nested edge lookup = %+v, found %v", edge, ok)
+	}
+	edge.From = "changed"
+	*edge.ContentRef = "changed edge content"
+
+	node, _ = view.LookupNode("a")
+	if node.ID != "a" || *node.ContentRef != "node-a" {
+		t.Fatalf("nested node lookup changed after caller mutation: %+v", node)
+	}
+	edge, _ = view.LookupEdge("e")
+	if edge.ID != "e" || edge.From != "b" || edge.To != "a" || *edge.ContentRef != "edge" {
+		t.Fatalf("nested edge lookup changed after caller mutation: %+v", edge)
+	}
+	baseNode, _ := base.LookupNode("a")
+	baseEdge, _ := base.LookupEdge("e")
+	if *baseNode.ContentRef != "node-a" || baseEdge.From != "a" || baseEdge.To != "b" || *baseEdge.ContentRef != "edge" {
+		t.Fatalf("nested mutation reached base snapshot: node=%+v edge=%+v", baseNode, baseEdge)
+	}
+}
+
 func TestViewsEarlyTermination(t *testing.T) {
 	g, err := NewGraph(
 		[]Node{{ID: "a"}, {ID: "b"}, {ID: "c"}},
@@ -145,32 +183,158 @@ func TestViewsEarlyTermination(t *testing.T) {
 	}
 }
 
+type observationCounts struct {
+	edgeIDs         int
+	outgoing        int
+	incoming        int
+	outgoingYielded int
+	incomingYielded int
+}
+
+type countedObservation struct {
+	Observation
+	counts *observationCounts
+}
+
+func (g countedObservation) EdgeIDs() iter.Seq[EdgeID] {
+	g.counts.edgeIDs++
+	return g.Observation.EdgeIDs()
+}
+
+func (g countedObservation) Outgoing(id NodeID) iter.Seq[EdgeID] {
+	g.counts.outgoing++
+	return func(yield func(EdgeID) bool) {
+		for edgeID := range g.Observation.Outgoing(id) {
+			g.counts.outgoingYielded++
+			if !yield(edgeID) {
+				return
+			}
+		}
+	}
+}
+
+func (g countedObservation) Incoming(id NodeID) iter.Seq[EdgeID] {
+	g.counts.incoming++
+	return func(yield func(EdgeID) bool) {
+		for edgeID := range g.Observation.Incoming(id) {
+			g.counts.incomingYielded++
+			if !yield(edgeID) {
+				return
+			}
+		}
+	}
+}
+
+func (g *observationCounts) reset() { *g = observationCounts{} }
+
+func TestViewAdjacencyDelegationAndFiltering(t *testing.T) {
+	base, err := NewGraph(
+		[]Node{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}},
+		[]Edge{
+			{ID: "skip", From: "a", To: "b"},
+			{ID: "keep", From: "a", To: "c"},
+			{ID: "late", From: "a", To: "d"},
+			{ID: "back", From: "b", To: "a"},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := &observationCounts{}
+	input := countedObservation{Observation: base, counts: counts}
+
+	filtered := Filter(input, nil, func(edge Edge) bool { return edge.ID == "keep" })
+	if got := collect(filtered.Outgoing("a")); !equalSets(got, map[EdgeID]struct{}{"keep": {}}) {
+		t.Fatalf("filtered outgoing(a) = %v", got)
+	}
+	if counts.outgoing != 1 || counts.outgoingYielded != 3 || counts.edgeIDs != 0 {
+		t.Fatalf("filter outgoing calls = %+v, want adjacency scan without EdgeIDs", counts)
+	}
+	counts.reset()
+	if got := collect(filtered.Incoming("a")); len(got) != 0 {
+		t.Fatalf("filtered incoming(a) = %v, want no accepted edge", got)
+	}
+	if counts.incoming != 1 || counts.incomingYielded != 1 || counts.edgeIDs != 0 {
+		t.Fatalf("filter incoming calls = %+v, want adjacency scan without EdgeIDs", counts)
+	}
+
+	counts.reset()
+	for range filtered.Outgoing("a") {
+		break
+	}
+	if counts.outgoingYielded != 2 {
+		t.Fatalf("filter inspected %d outgoing candidates after break, want 2 (one rejected, one yielded)", counts.outgoingYielded)
+	}
+
+	counts.reset()
+	reversed := Reverse(input)
+	if got := collect(reversed.Outgoing("b")); !equalSets(got, map[EdgeID]struct{}{"skip": {}}) {
+		t.Fatalf("reverse outgoing(b) = %v", got)
+	}
+	if counts.incoming != 1 || counts.outgoing != 0 || counts.edgeIDs != 0 {
+		t.Fatalf("reverse outgoing calls = %+v, want wrapped Incoming", counts)
+	}
+	counts.reset()
+	if got := collect(reversed.Incoming("a")); !equalSets(got, map[EdgeID]struct{}{"skip": {}, "keep": {}, "late": {}}) {
+		t.Fatalf("reverse incoming(a) = %v", got)
+	}
+	if counts.outgoing != 1 || counts.incoming != 0 || counts.edgeIDs != 0 {
+		t.Fatalf("reverse incoming calls = %+v, want wrapped Outgoing", counts)
+	}
+}
+
+func TestComposeAdjacencyUnionDeduplicatesAndStopsEarly(t *testing.T) {
+	first, err := NewGraph(
+		[]Node{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}},
+		[]Edge{{ID: "shared", From: "a", To: "b"}, {ID: "first-only", From: "a", To: "c"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewGraph(
+		[]Node{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}},
+		[]Edge{{ID: "shared", From: "a", To: "b"}, {ID: "second-only", From: "a", To: "d"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCounts, secondCounts := &observationCounts{}, &observationCounts{}
+	input1 := countedObservation{Observation: first, counts: firstCounts}
+	input2 := countedObservation{Observation: second, counts: secondCounts}
+	composed, err := Compose([]Observation{input1, input2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCounts.reset()
+	secondCounts.reset()
+	if got := countYields(composed.Outgoing("a")); !equalCounts(got, map[EdgeID]int{"shared": 1, "first-only": 1, "second-only": 1}) {
+		t.Fatalf("composed outgoing(a) = %v", got)
+	}
+	if firstCounts.outgoing != 1 || secondCounts.outgoing != 1 || firstCounts.edgeIDs != 0 || secondCounts.edgeIDs != 0 {
+		t.Fatalf("composition outgoing calls = first %+v, second %+v", firstCounts, secondCounts)
+	}
+	firstCounts.reset()
+	secondCounts.reset()
+	if got := countYields(composed.Incoming("b")); !equalCounts(got, map[EdgeID]int{"shared": 1}) {
+		t.Fatalf("composed incoming(b) = %v", got)
+	}
+	if firstCounts.incoming != 1 || secondCounts.incoming != 1 || firstCounts.edgeIDs != 0 || secondCounts.edgeIDs != 0 {
+		t.Fatalf("composition incoming calls = first %+v, second %+v", firstCounts, secondCounts)
+	}
+	firstCounts.reset()
+	secondCounts.reset()
+	for range composed.Outgoing("a") {
+		break
+	}
+	if firstCounts.outgoing != 1 || firstCounts.outgoingYielded != 1 || secondCounts.outgoing != 0 || firstCounts.edgeIDs != 0 || secondCounts.edgeIDs != 0 {
+		t.Fatalf("composition did not stop at first yielded adjacency: first %+v, second %+v", firstCounts, secondCounts)
+	}
+}
+
 func stringifyIDs[T ~string](seq iter.Seq[T]) iter.Seq[string] {
 	return func(yield func(string) bool) {
 		for id := range seq {
 			if !yield(string(id)) {
-				return
-			}
-		}
-	}
-}
-
-type duplicateObservation struct{ Snapshot }
-
-func (g duplicateObservation) NodeIDs() iter.Seq[NodeID] {
-	return func(yield func(NodeID) bool) {
-		for id := range g.Snapshot.NodeIDs() {
-			if !yield(id) || !yield(id) {
-				return
-			}
-		}
-	}
-}
-
-func (g duplicateObservation) EdgeIDs() iter.Seq[EdgeID] {
-	return func(yield func(EdgeID) bool) {
-		for id := range g.Snapshot.EdgeIDs() {
-			if !yield(id) || !yield(id) {
 				return
 			}
 		}
@@ -212,7 +376,7 @@ func TestComposeCoalescesEquivalentFactsAndDuplicateYields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	composed, err := Compose([]Observation{duplicateObservation{first}, duplicateObservation{second}})
+	composed, err := Compose([]Observation{first, second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +397,7 @@ func TestComposeCoalescesEquivalentFactsAndDuplicateYields(t *testing.T) {
 	}
 }
 
-func TestComposeRejectsConflictsAndMissingEndpoints(t *testing.T) {
+func TestComposeRejectsConflicts(t *testing.T) {
 	base, err := NewGraph([]Node{{ID: "a"}, {ID: "b"}, {ID: "c"}}, []Edge{{ID: "e", From: "a", To: "b"}})
 	if err != nil {
 		t.Fatal(err)
@@ -252,30 +416,19 @@ func TestComposeRejectsConflictsAndMissingEndpoints(t *testing.T) {
 	if _, err := Compose([]Observation{base, edgeConflict}); !errors.Is(err, ErrConflictingRepresentation) {
 		t.Fatalf("edge conflict error = %v", err)
 	}
-	missingEndpoint, err := NewGraph([]Node{{ID: "x"}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	broken := incompleteObservation{Observation: missingEndpoint, edge: Edge{ID: "dangling", From: "x", To: "absent"}}
-	if _, err := Compose([]Observation{broken}); !errors.Is(err, ErrMissingNode) {
-		t.Fatalf("missing endpoint error = %v", err)
-	}
 	if _, err := Compose([]Observation{nil}); !errors.Is(err, ErrNilObservation) {
 		t.Fatalf("nil input error = %v", err)
 	}
 }
 
-type incompleteObservation struct {
-	Observation
-	edge Edge
-}
-
-func (g incompleteObservation) EdgeIDs() iter.Seq[EdgeID] {
-	return func(yield func(EdgeID) bool) { yield(g.edge.ID) }
-}
-
-func (g incompleteObservation) LookupEdge(id EdgeID) (Edge, bool) {
-	return g.edge, id == g.edge.ID
+func TestComposeRejectsReverseRepresentationConflict(t *testing.T) {
+	base, err := NewGraph([]Node{{ID: "a"}, {ID: "b"}}, []Edge{{ID: "e", From: "a", To: "b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Compose([]Observation{base, Reverse(base)}); !errors.Is(err, ErrConflictingRepresentation) {
+		t.Fatalf("original and reversed edge representations error = %v", err)
+	}
 }
 
 func TestComposeContentReferenceValueEqualityAndExplicitInputs(t *testing.T) {

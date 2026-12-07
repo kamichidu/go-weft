@@ -7,11 +7,11 @@ import "iter"
 // only when its predicate accepts it and both endpoint nodes are present and
 // accepted by keepNode.
 //
-// Predicates must return the same result for the same representation while the
-// returned view is in use. The input observation must keep its facts stable and
-// internally consistent for that same period. In particular, a custom
-// Observation implementation must satisfy the Observation stability contract.
-// Enumeration order is unspecified.
+// Predicates must not mutate the received representation or its optional
+// content reference, and must return the same result for equal facts while the
+// returned view is in use. The input observation must keep its facts stable for
+// that same period. In particular, a custom Observation implementation must
+// satisfy the Observation contract. Enumeration order is unspecified.
 func Filter(g Observation, keepNode func(Node) bool, keepEdge func(Edge) bool) Observation {
 	return filteredObservation{graph: g, keepNode: keepNode, keepEdge: keepEdge}
 }
@@ -47,7 +47,7 @@ func (g filteredObservation) LookupNode(id NodeID) (Node, bool) {
 	if !ok || (g.keepNode != nil && !g.keepNode(node)) {
 		return Node{}, false
 	}
-	return cloneNode(node), true
+	return node, true
 }
 
 func (g filteredObservation) LookupEdge(id EdgeID) (Edge, bool) {
@@ -61,15 +61,27 @@ func (g filteredObservation) LookupEdge(id EdgeID) (Edge, bool) {
 	if _, ok := g.LookupNode(edge.To); !ok {
 		return Edge{}, false
 	}
-	return cloneEdge(edge), true
+	return edge, true
 }
 
 func (g filteredObservation) Outgoing(id NodeID) iter.Seq[EdgeID] {
-	return edgeIDsAt(g, id, true)
+	return func(yield func(EdgeID) bool) {
+		for edgeID := range g.graph.Outgoing(id) {
+			if _, ok := g.LookupEdge(edgeID); ok && !yield(edgeID) {
+				return
+			}
+		}
+	}
 }
 
 func (g filteredObservation) Incoming(id NodeID) iter.Seq[EdgeID] {
-	return edgeIDsAt(g, id, false)
+	return func(yield func(EdgeID) bool) {
+		for edgeID := range g.graph.Incoming(id) {
+			if _, ok := g.LookupEdge(edgeID); ok && !yield(edgeID) {
+				return
+			}
+		}
+	}
 }
 
 // Reverse returns a lazy view with each edge's direction reversed. Node and
@@ -97,7 +109,7 @@ func (g reversedObservation) LookupNode(id NodeID) (Node, bool) {
 	if !ok {
 		return Node{}, false
 	}
-	return cloneNode(node), true
+	return node, true
 }
 
 func (g reversedObservation) LookupEdge(id EdgeID) (Edge, bool) {
@@ -106,15 +118,15 @@ func (g reversedObservation) LookupEdge(id EdgeID) (Edge, bool) {
 		return Edge{}, false
 	}
 	edge.From, edge.To = edge.To, edge.From
-	return cloneEdge(edge), true
+	return edge, true
 }
 
 func (g reversedObservation) Outgoing(id NodeID) iter.Seq[EdgeID] {
-	return edgeIDsAt(g, id, true)
+	return g.graph.Incoming(id)
 }
 
 func (g reversedObservation) Incoming(id NodeID) iter.Seq[EdgeID] {
-	return edgeIDsAt(g, id, false)
+	return g.graph.Outgoing(id)
 }
 
 // Subgraph returns a lazy observation restricted to the supplied node and edge
@@ -131,89 +143,14 @@ func Subgraph(g Observation, nodeIDs []NodeID, edgeIDs []EdgeID) Observation {
 	for _, id := range edgeIDs {
 		edges[id] = struct{}{}
 	}
-	return subgraphObservation{graph: g, nodes: nodes, edges: edges}
-}
-
-type subgraphObservation struct {
-	graph Observation
-	nodes map[NodeID]struct{}
-	edges map[EdgeID]struct{}
-}
-
-func (g subgraphObservation) NodeIDs() iter.Seq[NodeID] {
-	return func(yield func(NodeID) bool) {
-		for id := range g.graph.NodeIDs() {
-			if _, selected := g.nodes[id]; selected {
-				if _, ok := g.LookupNode(id); ok && !yield(id) {
-					return
-				}
-			}
-		}
-	}
-}
-
-func (g subgraphObservation) EdgeIDs() iter.Seq[EdgeID] {
-	return func(yield func(EdgeID) bool) {
-		for id := range g.graph.EdgeIDs() {
-			if _, selected := g.edges[id]; selected {
-				if _, ok := g.LookupEdge(id); ok && !yield(id) {
-					return
-				}
-			}
-		}
-	}
-}
-
-func (g subgraphObservation) LookupNode(id NodeID) (Node, bool) {
-	if _, selected := g.nodes[id]; !selected {
-		return Node{}, false
-	}
-	node, ok := g.graph.LookupNode(id)
-	if !ok {
-		return Node{}, false
-	}
-	return cloneNode(node), true
-}
-
-func (g subgraphObservation) LookupEdge(id EdgeID) (Edge, bool) {
-	if _, selected := g.edges[id]; !selected {
-		return Edge{}, false
-	}
-	edge, ok := g.graph.LookupEdge(id)
-	if !ok {
-		return Edge{}, false
-	}
-	if _, ok := g.LookupNode(edge.From); !ok {
-		return Edge{}, false
-	}
-	if _, ok := g.LookupNode(edge.To); !ok {
-		return Edge{}, false
-	}
-	return cloneEdge(edge), true
-}
-
-func (g subgraphObservation) Outgoing(id NodeID) iter.Seq[EdgeID] {
-	return edgeIDsAt(g, id, true)
-}
-
-func (g subgraphObservation) Incoming(id NodeID) iter.Seq[EdgeID] {
-	return edgeIDsAt(g, id, false)
-}
-
-func edgeIDsAt(g Observation, id NodeID, outgoing bool) iter.Seq[EdgeID] {
-	return func(yield func(EdgeID) bool) {
-		for edgeID := range g.EdgeIDs() {
-			edge, ok := g.LookupEdge(edgeID)
-			if !ok {
-				continue
-			}
-			matches := edge.To == id
-			if outgoing {
-				matches = edge.From == id
-			}
-			if matches && !yield(edgeID) {
-				return
-			}
-		}
-	}
+	return Filter(g,
+		func(node Node) bool {
+			_, ok := nodes[node.ID]
+			return ok
+		},
+		func(edge Edge) bool {
+			_, ok := edges[edge.ID]
+			return ok
+		},
+	)
 }

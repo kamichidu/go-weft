@@ -12,9 +12,6 @@ var (
 	ErrConflictingRepresentation = errors.New("conflicting graph representation")
 	// ErrNilObservation identifies a nil input to Compose.
 	ErrNilObservation = errors.New("nil graph observation")
-	// ErrInvalidObservation identifies an enumeration/lookup mismatch in a
-	// composition input.
-	ErrInvalidObservation = errors.New("inconsistent graph observation")
 )
 
 // Compose creates a lazy observation over an explicit slice of graph inputs.
@@ -25,14 +22,12 @@ var (
 // Validation enumerates each input and performs one lookup per enumerated
 // identity. Its elapsed time depends on the lookup costs of the input
 // observations, and it uses transient O(V+E) representation state across the
-// inputs. This validation is required to detect representation conflicts and
-// endpoint closure violations before exposing a valid observation. The
-// validation state is discarded afterward; the returned observation retains
-// no graph copy or lookup indexes and resolves lookups and adjacency lazily by
-// scanning its inputs. The input observations must keep all facts stable and
-// internally consistent for as long as the returned observation is used.
-// Custom Observation implementations must satisfy that contract. Enumeration
-// order is unspecified.
+// inputs. It checks representation consistency across inputs and endpoint
+// closure before exposing the result. The validation state is discarded
+// afterward; the returned observation retains no graph copy or lookup indexes
+// and resolves lookups lazily by scanning its inputs. Composition relies on
+// each input satisfying the Observation contract for stable and coherent
+// enumeration, lookup, and adjacency facts. Enumeration order is unspecified.
 func Compose(inputs []Observation) (Observation, error) {
 	graphs := append([]Observation(nil), inputs...)
 	for i, graph := range graphs {
@@ -42,35 +37,29 @@ func Compose(inputs []Observation) (Observation, error) {
 	}
 
 	nodes := make(map[NodeID]Node)
-	for graphIndex, graph := range graphs {
+	for _, graph := range graphs {
 		for id := range graph.NodeIDs() {
-			node, ok := graph.LookupNode(id)
-			if !ok || node.ID != id {
-				return nil, fmt.Errorf("%w: input %d enumerated node %q without matching lookup", ErrInvalidObservation, graphIndex, id)
-			}
+			node, _ := graph.LookupNode(id)
 			if previous, exists := nodes[id]; exists {
 				if !sameNode(previous, node) {
 					return nil, fmt.Errorf("%w: node %q", ErrConflictingRepresentation, id)
 				}
 			} else {
-				nodes[id] = cloneNode(node)
+				nodes[id] = node
 			}
 		}
 	}
 
 	edges := make(map[EdgeID]Edge)
-	for graphIndex, graph := range graphs {
+	for _, graph := range graphs {
 		for id := range graph.EdgeIDs() {
-			edge, ok := graph.LookupEdge(id)
-			if !ok || edge.ID != id {
-				return nil, fmt.Errorf("%w: input %d enumerated edge %q without matching lookup", ErrInvalidObservation, graphIndex, id)
-			}
+			edge, _ := graph.LookupEdge(id)
 			if previous, exists := edges[id]; exists {
 				if !sameEdge(previous, edge) {
 					return nil, fmt.Errorf("%w: edge %q", ErrConflictingRepresentation, id)
 				}
 			} else {
-				edges[id] = cloneEdge(edge)
+				edges[id] = edge
 			}
 		}
 	}
@@ -142,7 +131,7 @@ func (g composedObservation) EdgeIDs() iter.Seq[EdgeID] {
 func (g composedObservation) LookupNode(id NodeID) (Node, bool) {
 	for _, graph := range g.graphs {
 		if node, ok := graph.LookupNode(id); ok {
-			return cloneNode(node), true
+			return node, true
 		}
 	}
 	return Node{}, false
@@ -151,16 +140,42 @@ func (g composedObservation) LookupNode(id NodeID) (Node, bool) {
 func (g composedObservation) LookupEdge(id EdgeID) (Edge, bool) {
 	for _, graph := range g.graphs {
 		if edge, ok := graph.LookupEdge(id); ok {
-			return cloneEdge(edge), true
+			return edge, true
 		}
 	}
 	return Edge{}, false
 }
 
 func (g composedObservation) Outgoing(id NodeID) iter.Seq[EdgeID] {
-	return edgeIDsAt(g, id, true)
+	return func(yield func(EdgeID) bool) {
+		seen := make(map[EdgeID]struct{})
+		for _, graph := range g.graphs {
+			for edgeID := range graph.Outgoing(id) {
+				if _, ok := seen[edgeID]; ok {
+					continue
+				}
+				seen[edgeID] = struct{}{}
+				if !yield(edgeID) {
+					return
+				}
+			}
+		}
+	}
 }
 
 func (g composedObservation) Incoming(id NodeID) iter.Seq[EdgeID] {
-	return edgeIDsAt(g, id, false)
+	return func(yield func(EdgeID) bool) {
+		seen := make(map[EdgeID]struct{})
+		for _, graph := range g.graphs {
+			for edgeID := range graph.Incoming(id) {
+				if _, ok := seen[edgeID]; ok {
+					continue
+				}
+				seen[edgeID] = struct{}{}
+				if !yield(edgeID) {
+					return
+				}
+			}
+		}
+	}
 }
