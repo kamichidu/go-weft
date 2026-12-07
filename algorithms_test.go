@@ -1,7 +1,6 @@
 package weft
 
 import (
-	"errors"
 	"iter"
 	"reflect"
 	"testing"
@@ -9,8 +8,11 @@ import (
 
 type algorithmObservation struct {
 	Observation
-	outgoing int
-	incoming int
+	nodeLookups     int
+	edgeLookups     int
+	outgoingCalls   int
+	outgoingYielded int
+	incomingCalls   int
 }
 
 func (o *algorithmObservation) NodeIDs() iter.Seq[NodeID] {
@@ -21,14 +23,37 @@ func (o *algorithmObservation) EdgeIDs() iter.Seq[EdgeID] {
 	panic("algorithm enumerated all edge IDs")
 }
 
+func (o *algorithmObservation) LookupNode(id NodeID) (Node, bool) {
+	o.nodeLookups++
+	return o.Observation.LookupNode(id)
+}
+
+func (o *algorithmObservation) LookupEdge(id EdgeID) (Edge, bool) {
+	o.edgeLookups++
+	return o.Observation.LookupEdge(id)
+}
+
 func (o *algorithmObservation) Outgoing(node NodeID) iter.Seq[EdgeID] {
-	o.outgoing++
-	return o.Observation.Outgoing(node)
+	o.outgoingCalls++
+	return func(yield func(EdgeID) bool) {
+		for edgeID := range o.Observation.Outgoing(node) {
+			o.outgoingYielded++
+			if !yield(edgeID) {
+				return
+			}
+		}
+	}
 }
 
 func (o *algorithmObservation) Incoming(node NodeID) iter.Seq[EdgeID] {
-	o.incoming++
+	o.incomingCalls++
 	return o.Observation.Incoming(node)
+}
+
+func (o *algorithmObservation) resetTraversalCounts() {
+	o.edgeLookups = 0
+	o.outgoingCalls = 0
+	o.outgoingYielded = 0
 }
 
 func graphForAlgorithms(t *testing.T) Snapshot {
@@ -59,115 +84,113 @@ func collectNodes(seq iter.Seq[NodeID]) []NodeID {
 	return nodes
 }
 
-func TestBreadthFirstReachabilityAndEarlyStopUseAdjacency(t *testing.T) {
-	base := graphForAlgorithms(t)
-	observation := &algorithmObservation{Observation: base}
+func TestBreadthFirstDiscoveryOrderAndRepeatability(t *testing.T) {
+	observation := &algorithmObservation{Observation: graphForAlgorithms(t)}
+	seq := BreadthFirst(observation, "a")
+	for range 2 {
+		if got, want := collectNodes(seq), []NodeID{"a", "b", "c", "d"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("BreadthFirst(a) = %v, want %v", got, want)
+		}
+	}
+	if observation.outgoingCalls != 8 {
+		t.Fatalf("repeatable sequence requested Outgoing %d times, want 4 per iteration", observation.outgoingCalls)
+	}
+	if observation.edgeLookups != 14 {
+		t.Fatalf("repeatable sequence looked up %d edges, want 7 per iteration", observation.edgeLookups)
+	}
+}
 
-	seq, err := BreadthFirst(observation, "a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, want := collectNodes(seq), []NodeID{"a", "b", "c", "d"}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("BreadthFirst(a) = %v, want %v", got, want)
-	}
-	if observation.outgoing != 4 {
-		t.Fatalf("BreadthFirst requested Outgoing %d times, want once per reached node", observation.outgoing)
-	}
-
-	observation.outgoing = 0
-	seq, err = BreadthFirst(observation, "a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var stopped []NodeID
-	for node := range seq {
-		stopped = append(stopped, node)
+func TestBreadthFirstStopsAtDiscoveryAndAtStart(t *testing.T) {
+	observation := &algorithmObservation{Observation: graphForAlgorithms(t)}
+	var got []NodeID
+	for node := range BreadthFirst(observation, "a") {
+		got = append(got, node)
 		if node == "b" {
 			break
 		}
 	}
-	if got, want := stopped, []NodeID{"a", "b"}; !reflect.DeepEqual(got, want) {
+	if want := []NodeID{"a", "b"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("early-stopped traversal yielded %v, want %v", got, want)
 	}
-	if observation.outgoing != 1 {
-		t.Fatalf("early-stopped traversal requested Outgoing %d times, want 1", observation.outgoing)
+	if observation.outgoingCalls != 1 || observation.outgoingYielded != 2 || observation.edgeLookups != 2 {
+		t.Fatalf("early stop counts = adjacency calls %d, yielded edges %d, edge lookups %d; want 1, 2, 2", observation.outgoingCalls, observation.outgoingYielded, observation.edgeLookups)
 	}
 
-	observation.outgoing = 0
-	reachable, err := Reachable(observation, "a", "d")
-	if err != nil || !reachable {
-		t.Fatalf("Reachable(a, d) = %v, %v; want true, nil", reachable, err)
+	observation.resetTraversalCounts()
+	for range BreadthFirst(observation, "a") {
+		break
 	}
-	if observation.outgoing > 3 {
-		t.Fatalf("reachability explored %d nodes after finding d", observation.outgoing)
-	}
-	if reachable, err := Reachable(observation, "a", "a"); err != nil || !reachable {
-		t.Fatalf("Reachable(a, a) = %v, %v; want true, nil", reachable, err)
-	}
-	observation.outgoing = 0
-	reachable, err = Reachable(observation, "d", "b")
-	if err != nil || reachable {
-		t.Fatalf("Reachable(d, b) = %v, %v; want false, nil", reachable, err)
-	}
-	if observation.outgoing != 1 {
-		t.Fatalf("unreachable search requested Outgoing %d times, want 1 for d", observation.outgoing)
+	if observation.outgoingCalls != 0 || observation.outgoingYielded != 0 || observation.edgeLookups != 0 {
+		t.Fatalf("stopping at start touched adjacency: calls %d, yielded edges %d, lookups %d", observation.outgoingCalls, observation.outgoingYielded, observation.edgeLookups)
 	}
 }
 
-func TestDegreesCountParallelEdgesAndSelfLoops(t *testing.T) {
+func TestReachabilityAndDegreesUseAdjacency(t *testing.T) {
 	observation := &algorithmObservation{Observation: graphForAlgorithms(t)}
-	if got, err := OutDegree(observation, "a"); err != nil || got != 4 {
-		t.Fatalf("OutDegree(a) = %d, %v; want 4, nil", got, err)
+	if !Reachable(observation, "a", "d") {
+		t.Fatal("Reachable(a, d) = false, want true")
 	}
-	if got, err := InDegree(observation, "a"); err != nil || got != 2 {
-		t.Fatalf("InDegree(a) = %d, %v; want 2, nil", got, err)
+	if observation.outgoingYielded != 7 || observation.edgeLookups != 7 {
+		t.Fatalf("reachability examined %d edges with %d lookups, want 7 each", observation.outgoingYielded, observation.edgeLookups)
 	}
-	if got, err := OutDegree(observation, "isolated"); err != nil || got != 0 {
-		t.Fatalf("OutDegree(isolated) = %d, %v; want 0, nil", got, err)
+	observation.resetTraversalCounts()
+	if Reachable(observation, "d", "b") {
+		t.Fatal("Reachable(d, b) = true, want false")
 	}
-	if got, err := InDegree(observation, "isolated"); err != nil || got != 0 {
-		t.Fatalf("InDegree(isolated) = %d, %v; want 0, nil", got, err)
+	if observation.outgoingCalls != 1 {
+		t.Fatalf("unreachable search requested Outgoing %d times, want once for d", observation.outgoingCalls)
 	}
-	if observation.outgoing != 2 || observation.incoming != 2 {
-		t.Fatalf("degree access paths = outgoing:%d incoming:%d", observation.outgoing, observation.incoming)
+
+	observation.nodeLookups = 0
+	if got := OutDegree(observation, "a"); got != 4 {
+		t.Fatalf("OutDegree(a) = %d, want 4", got)
+	}
+	if got := InDegree(observation, "a"); got != 2 {
+		t.Fatalf("InDegree(a) = %d, want 2", got)
+	}
+	if got := OutDegree(observation, "isolated"); got != 0 {
+		t.Fatalf("OutDegree(isolated) = %d, want 0", got)
+	}
+	if got := InDegree(observation, "isolated"); got != 0 {
+		t.Fatalf("InDegree(isolated) = %d, want 0", got)
+	}
+	if got := InDegree(observation, "missing"); got != 0 {
+		t.Fatalf("InDegree(missing) = %d, want 0", got)
+	}
+	if got := OutDegree(observation, "missing"); got != 0 {
+		t.Fatalf("OutDegree(missing) = %d, want 0", got)
+	}
+	if observation.nodeLookups != 0 {
+		t.Fatalf("degree queries looked up %d nodes, want no lookup", observation.nodeLookups)
 	}
 }
 
-func TestMissingAndIsolatedNodes(t *testing.T) {
-	base := graphForAlgorithms(t)
-	observation := &algorithmObservation{Observation: base}
-	if _, err := Reachable(observation, "missing", "isolated"); !errors.Is(err, ErrNodeNotFound) {
-		t.Fatalf("Reachable with missing start error = %v, want ErrNodeNotFound", err)
+func TestMissingIsolatedAndReflexiveReachability(t *testing.T) {
+	observation := &algorithmObservation{Observation: graphForAlgorithms(t)}
+	if got := collectNodes(BreadthFirst(observation, "missing")); len(got) != 0 {
+		t.Fatalf("BreadthFirst(missing) = %v, want empty sequence", got)
 	}
-	if reachable, err := Reachable(observation, "isolated", "absent"); err != nil || reachable {
-		t.Fatalf("Reachable(isolated, absent) = %v, %v; want false, nil", reachable, err)
+	if Reachable(observation, "missing", "missing") {
+		t.Fatal("missing start and target should not be reachable")
 	}
-	seq, err := BreadthFirst(observation, "isolated")
-	if err != nil {
-		t.Fatal(err)
+	if Reachable(observation, "isolated", "missing") {
+		t.Fatal("missing target should not be reachable")
 	}
-	if got, want := collectNodes(seq), []NodeID{"isolated"}; !reflect.DeepEqual(got, want) {
+	if !Reachable(observation, "isolated", "isolated") {
+		t.Fatal("existing isolated node should be reachable from itself")
+	}
+	if got, want := collectNodes(BreadthFirst(observation, "isolated")), []NodeID{"isolated"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("BreadthFirst(isolated) = %v, want %v", got, want)
 	}
-	if _, err := BreadthFirst(observation, "missing"); !errors.Is(err, ErrNodeNotFound) {
-		t.Fatalf("BreadthFirst with missing start error = %v, want ErrNodeNotFound", err)
-	}
-	if _, err := InDegree(observation, "missing"); !errors.Is(err, ErrNodeNotFound) {
-		t.Fatalf("InDegree with missing node error = %v, want ErrNodeNotFound", err)
-	}
-	if _, err := OutDegree(observation, "missing"); !errors.Is(err, ErrNodeNotFound) {
-		t.Fatalf("OutDegree with missing node error = %v, want ErrNodeNotFound", err)
-	}
 }
 
-func TestAlgorithmsWorkWithReverseFilterAndComposition(t *testing.T) {
+func TestAlgorithmsWorkWithReverseFilterCompositionAndNestedViews(t *testing.T) {
 	base := graphForAlgorithms(t)
 	filtered := Filter(base, func(node Node) bool { return node.ID != "d" }, nil)
 	composed, err := Compose([]Observation{filtered, filtered})
 	if err != nil {
 		t.Fatal(err)
 	}
-
 	cases := []struct {
 		name          string
 		observation   Observation
@@ -186,22 +209,17 @@ func TestAlgorithmsWorkWithReverseFilterAndComposition(t *testing.T) {
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			observation := &algorithmObservation{Observation: test.observation}
-			reachable, err := Reachable(observation, test.start, test.target)
-			if err != nil || reachable != test.wantReachable {
-				t.Fatalf("Reachable(%s, %s) = %v, %v; want %v", test.start, test.target, reachable, err, test.wantReachable)
+			if got := Reachable(observation, test.start, test.target); got != test.wantReachable {
+				t.Fatalf("Reachable(%s, %s) = %v, want %v", test.start, test.target, got, test.wantReachable)
 			}
-			seq, err := BreadthFirst(observation, test.start)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := collectNodes(seq); !reflect.DeepEqual(got, test.wantTraversal) {
+			if got := collectNodes(BreadthFirst(observation, test.start)); !reflect.DeepEqual(got, test.wantTraversal) {
 				t.Fatalf("BreadthFirst(%s) = %v, want %v", test.start, got, test.wantTraversal)
 			}
-			if got, err := InDegree(observation, test.start); err != nil || got != test.wantInDegree {
-				t.Fatalf("InDegree(%s) = %d, %v; want %d", test.start, got, err, test.wantInDegree)
+			if got := InDegree(observation, test.start); got != test.wantInDegree {
+				t.Fatalf("InDegree(%s) = %d, want %d", test.start, got, test.wantInDegree)
 			}
-			if got, err := OutDegree(observation, test.start); err != nil || got != test.wantOutDegree {
-				t.Fatalf("OutDegree(%s) = %d, %v; want %d", test.start, got, err, test.wantOutDegree)
+			if got := OutDegree(observation, test.start); got != test.wantOutDegree {
+				t.Fatalf("OutDegree(%s) = %d, want %d", test.start, got, test.wantOutDegree)
 			}
 		})
 	}

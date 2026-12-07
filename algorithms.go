@@ -1,119 +1,77 @@
 package weft
 
-import (
-	"errors"
-	"fmt"
-	"iter"
-)
+import "iter"
 
-// ErrNodeNotFound indicates an identity is absent from an observation.
-var ErrNodeNotFound = errors.New("node not found in observation")
-
-func missingNode(id NodeID) error {
-	return fmt.Errorf("%w: %q", ErrNodeNotFound, id)
+// Reachable reports whether target is reachable from start by following
+// directed edges in g. An absent start or target returns false. An existing
+// start is reachable from itself, including when it is isolated. Callers can
+// use LookupNode when they need to distinguish absence. The search stops as
+// soon as the target is yielded by BreadthFirst. Its work is proportional to
+// discovered nodes and adjacency entries examined, plus the costs of the
+// initial LookupNode(start), edge lookups, and adjacency iterators; views may
+// add their own cost.
+func Reachable(g Observation, start, target NodeID) bool {
+	for node := range BreadthFirst(g, start) {
+		if node == target {
+			return true
+		}
+	}
+	return false
 }
 
-// Reachable reports whether target can be reached from start by following
-// directed edges in observation. A missing start returns ErrNodeNotFound; a
-// missing target returns false. The search stops when target is discovered.
-// Its work is proportional to the visited nodes and outgoing edges examined,
-// plus the costs of the observation's lookups and adjacency iterators. Views
-// may perform additional work to provide those facts.
-func Reachable(observation Observation, start, target NodeID) (bool, error) {
-	if observation == nil {
-		return false, ErrNilObservation
-	}
-	if _, ok := observation.LookupNode(start); !ok {
-		return false, missingNode(start)
-	}
-	if start == target {
-		return true, nil
-	}
-
-	found := walkBreadthFirst(observation, start, func(NodeID) bool { return true }, func(node NodeID) bool {
-		return node == target
-	})
-	return found, nil
-}
-
-// BreadthFirst returns a sequence that visits start first, followed by nodes
-// in breadth-first queue order. Among nodes at the same distance, order
-// follows the observation's Outgoing iterator; Observation does not otherwise
-// promise an enumeration order. A missing start returns ErrNodeNotFound before
-// the sequence is returned. Returning false from yield stops traversal.
-// Traversal work is proportional to visited nodes and outgoing edges examined,
-// plus the costs of the observation's lookups and adjacency iterators. Views
-// may perform additional work to provide those facts.
-func BreadthFirst(observation Observation, start NodeID) (iter.Seq[NodeID], error) {
-	if observation == nil {
-		return nil, ErrNilObservation
-	}
-	if _, ok := observation.LookupNode(start); !ok {
-		return nil, missingNode(start)
+// BreadthFirst returns a repeatable sequence that yields start first, then
+// nodes as they are discovered in breadth-first order. Ties follow g's
+// Outgoing iterator order, which is otherwise unspecified by Observation. A
+// missing start produces an empty sequence. Returning false from yield stops
+// immediately, including during adjacency iteration. Each iteration has fresh
+// traversal state. Work is proportional to discovered nodes and adjacency
+// entries examined, plus the cost of the initial LookupNode(start), edge
+// lookups, and adjacency iterators; views may add their own cost.
+func BreadthFirst(g Observation, start NodeID) iter.Seq[NodeID] {
+	if _, ok := g.LookupNode(start); !ok {
+		return func(func(NodeID) bool) {}
 	}
 	return func(yield func(NodeID) bool) {
-		walkBreadthFirst(observation, start, yield, nil)
-	}, nil
+		seen := map[NodeID]struct{}{start: {}}
+		queue := []NodeID{start}
+		if !yield(start) {
+			return
+		}
+		for head := 0; head < len(queue); head++ {
+			node := queue[head]
+			for edgeID := range g.Outgoing(node) {
+				edge, _ := g.LookupEdge(edgeID)
+				if _, ok := seen[edge.To]; ok {
+					continue
+				}
+				seen[edge.To] = struct{}{}
+				queue = append(queue, edge.To)
+				if !yield(edge.To) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // InDegree returns the number of incoming edge identities for node. Parallel
 // edges are counted separately, and a self-loop contributes one incoming edge.
-// A missing node returns ErrNodeNotFound. Work follows the observation's
-// Incoming iterator costs.
-func InDegree(observation Observation, node NodeID) (int, error) {
-	if observation == nil {
-		return 0, ErrNilObservation
-	}
-	if _, ok := observation.LookupNode(node); !ok {
-		return 0, missingNode(node)
-	}
+// An absent node has degree zero. Work follows g's Incoming iterator costs.
+func InDegree(g Observation, node NodeID) int {
 	degree := 0
-	for range observation.Incoming(node) {
+	for range g.Incoming(node) {
 		degree++
 	}
-	return degree, nil
+	return degree
 }
 
 // OutDegree returns the number of outgoing edge identities for node. Parallel
 // edges are counted separately, and a self-loop contributes one outgoing edge.
-// A missing node returns ErrNodeNotFound. Work follows the observation's
-// Outgoing iterator costs.
-func OutDegree(observation Observation, node NodeID) (int, error) {
-	if observation == nil {
-		return 0, ErrNilObservation
-	}
-	if _, ok := observation.LookupNode(node); !ok {
-		return 0, missingNode(node)
-	}
+// An absent node has degree zero. Work follows g's Outgoing iterator costs.
+func OutDegree(g Observation, node NodeID) int {
 	degree := 0
-	for range observation.Outgoing(node) {
+	for range g.Outgoing(node) {
 		degree++
 	}
-	return degree, nil
-}
-
-// walkBreadthFirst visits each reachable node once and returns when yield
-// declines a node. Nodes are marked when enqueued, so cycles and parallel edges
-// cannot enqueue a node repeatedly.
-func walkBreadthFirst(observation Observation, start NodeID, yield func(NodeID) bool, discovered func(NodeID) bool) bool {
-	seen := map[NodeID]struct{}{start: {}}
-	queue := []NodeID{start}
-	for head := 0; head < len(queue); head++ {
-		node := queue[head]
-		if !yield(node) {
-			return false
-		}
-		for edgeID := range observation.Outgoing(node) {
-			edge, _ := observation.LookupEdge(edgeID)
-			if _, ok := seen[edge.To]; ok {
-				continue
-			}
-			seen[edge.To] = struct{}{}
-			if discovered != nil && discovered(edge.To) {
-				return true
-			}
-			queue = append(queue, edge.To)
-		}
-	}
-	return false
+	return degree
 }
