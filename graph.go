@@ -16,16 +16,20 @@ type NodeID string
 type EdgeID string
 
 // ContentRef is an opaque reference to externally owned immutable content.
-// Weft neither stores nor resolves the referenced bytes.
+// Weft neither stores nor resolves the referenced bytes; applications own the
+// referenced content and its lifecycle.
 type ContentRef string
 
-// Node is a graph-relative node representation.
+// Node is a graph-relative representation of a node identity. Its ContentRef,
+// when present, refers to content owned and managed by the application.
 type Node struct {
 	ID         NodeID
 	ContentRef *ContentRef
 }
 
-// Edge is a graph-relative directed edge representation.
+// Edge is a graph-relative directed representation of an edge identity. Its
+// endpoints and ContentRef may differ between graph observations that contain
+// the same identity. The application owns and manages referenced content.
 type Edge struct {
 	ID         EdgeID
 	From       NodeID
@@ -55,7 +59,8 @@ type Observation interface {
 }
 
 // Snapshot is an immutable graph observation. Its zero value is an empty
-// graph. Callers select a Snapshot or Observation at an operation boundary.
+// graph. Its facts remain stable for its lifetime, and concurrent reads are
+// safe. Callers select a Snapshot or Observation at an operation boundary.
 type Snapshot struct {
 	state *graphState
 }
